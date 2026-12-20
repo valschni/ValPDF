@@ -4221,7 +4221,7 @@ class MainActivity : Activity() {
                     val hs = boxW / natural
                     val pos = user(box.left / bw, box.bottom / bh - 0.2f * boxH / dispH)
                     cs.beginText()
-                    cs.setRenderingMode(RenderingMode.NEUTRAL)
+                    cs.setRenderingMode(RenderingMode.NEITHER)
                     cs.setFont(font, size)
                     cs.setTextMatrix(com.tom_roush.pdfbox.util.Matrix(hs * cosT, hs * sinT, -sinT, cosT, pos[0], pos[1]))
                     cs.showText(txt)
@@ -4361,7 +4361,7 @@ class MainActivity : Activity() {
                     val x = box.left * sx
                     val y = ph - box.bottom * sy + boxH * 0.2f
                     cs.beginText()
-                    cs.setRenderingMode(RenderingMode.NEUTRAL)
+                    cs.setRenderingMode(RenderingMode.NEITHER)
                     cs.setFont(font, size)
                     cs.setTextMatrix(com.tom_roush.pdfbox.util.Matrix(hs, 0f, 0f, 1f, x, y))
                     cs.showText(txt)
