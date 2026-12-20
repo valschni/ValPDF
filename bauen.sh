@@ -7,6 +7,7 @@ mkdir -p app/src/main/java/de/pdfapp
 mkdir -p app/src/main/res/drawable-nodpi
 mkdir -p app/src/main/res/mipmap-anydpi-v26
 mkdir -p app/src/main/res/values
+mkdir -p app/src/main/res/xml
 mv MainActivity.kt app/src/main/java/de/pdfapp/MainActivity.kt
 mv AndroidManifest.xml app/src/main/AndroidManifest.xml
 mv debug.keystore app/debug.keystore
@@ -98,6 +99,7 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
     implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("com.google.mlkit:barcode-scanning:17.2.0")
 }
 EOF
 
@@ -129,6 +131,14 @@ cat > app/src/main/res/values/strings.xml <<'EOF'
 <resources>
     <string name="app_name">Quackly</string>
 </resources>
+EOF
+
+# ---- Freigabe-Ordner für "Versenden" ----
+cat > app/src/main/res/xml/file_paths.xml <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="share" path="share/" />
+</paths>
 EOF
 
 # ---- APK bauen ----

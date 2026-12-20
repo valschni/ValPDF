@@ -2,6 +2,9 @@ package de.pdfapp
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
 import android.content.Intent
@@ -30,6 +33,8 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.text.InputType
+import android.text.TextPaint
+import android.text.TextUtils
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.format.DateUtils
@@ -39,6 +44,7 @@ import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.util.LruCache
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.ViewConfiguration
@@ -87,7 +93,12 @@ import com.tom_roush.pdfbox.pdmodel.interactive.form.PDRadioButton
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDTerminalField
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDTextField
 import com.tom_roush.pdfbox.text.PDFTextStripper
+import androidx.core.content.FileProvider
 import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.barcode.BarcodeScanner
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -106,6 +117,9 @@ private const val MAX_MATCHES = 3000
 
 /** Ein Suchtreffer: Seite und die Markierungs-Rechtecke (0..1 der Seitengröße). */
 class Match(val page: Int, val rects: List<RectF>)
+
+/** Ein gelesener QR-Code: Seite, Lage (0..1 der Seitengröße), Inhalt und Art (0 Weblink, 1 mailto/tel/sms/geo, 2 sonstiger Text). */
+class QrInfo(val page: Int, val rect: RectF, val text: String, val kind: Int)
 
 /** Wird geworfen, um eine laufende Textauswertung abzubrechen. */
 class SearchStop : RuntimeException()
@@ -294,6 +308,72 @@ class PageView(ctx: Context) : View(ctx) {
         )
     }
 
+    var qr: QrInfo? = null
+    private val qrText = TextPaint(Paint.ANTI_ALIAS_FLAG)
+    private val qrFill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val qrLine = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val bubble = RectF()
+    private var bubbleLabel = ""
+    private var bubbleHint = ""
+
+    private fun layoutBubble(q: QrInfo) {
+        val zW = width * zoom
+        val zH = height.toFloat()
+        val cx = (q.rect.left + q.rect.right) / 2f * zW - panX
+        val cy = (q.rect.top + q.rect.bottom) / 2f * zH
+        val pad = 10f * dens
+        qrText.typeface = Typeface.DEFAULT_BOLD
+        qrText.textSize = 15f * dens
+        val avail = maxOf(40f * dens, width * 0.9f - 2f * pad)
+        bubbleLabel = TextUtils.ellipsize(q.text.replace('\n', ' ').trim(), qrText, avail, TextUtils.TruncateAt.MIDDLE).toString()
+        val w1 = qrText.measureText(bubbleLabel)
+        qrText.typeface = Typeface.DEFAULT
+        qrText.textSize = 12f * dens
+        bubbleHint = when (q.kind) {
+            0 -> "Tippen: in Firefox öffnen"
+            1 -> "Tippen: öffnen"
+            else -> "Tippen: Text kopieren"
+        }
+        val w2 = qrText.measureText(bubbleHint)
+        val w = maxOf(w1, w2) + 2f * pad
+        val h = 2f * pad + 34f * dens
+        val m = 4f * dens
+        val bx = (cx - w / 2f).coerceIn(m, maxOf(m, width - w - m))
+        val by = (cy - h / 2f).coerceIn(0f, maxOf(0f, height - h))
+        bubble.set(bx, by, bx + w, by + h)
+    }
+
+    private fun drawQr(c: Canvas, zW: Float, zH: Float) {
+        val q = qr ?: return
+        if (width <= 0) return
+        mark(c, q.rect.left * zW - panX, q.rect.top * zH, q.rect.right * zW - panX, q.rect.bottom * zH, Color.rgb(46, 160, 67))
+        layoutBubble(q)
+        val rad = 10f * dens
+        qrFill.color = Color.argb(245, 21, 101, 192)
+        c.drawRoundRect(bubble, rad, rad, qrFill)
+        qrLine.style = Paint.Style.STROKE
+        qrLine.strokeWidth = 2f * dens
+        qrLine.color = Color.WHITE
+        c.drawRoundRect(bubble, rad, rad, qrLine)
+        val pad = 10f * dens
+        qrText.color = Color.WHITE
+        qrText.typeface = Typeface.DEFAULT_BOLD
+        qrText.textSize = 15f * dens
+        c.drawText(bubbleLabel, bubble.left + pad, bubble.top + pad + 15f * dens, qrText)
+        qrText.typeface = Typeface.DEFAULT
+        qrText.textSize = 12f * dens
+        qrText.color = Color.argb(230, 255, 255, 255)
+        c.drawText(bubbleHint, bubble.left + pad, bubble.top + pad + 32f * dens, qrText)
+    }
+
+    /** Liegt der Punkt (in Ansichts-Pixeln) auf der Link-Blase? */
+    fun qrHit(px: Float, py: Float): Boolean {
+        val q = qr ?: return false
+        if (width <= 0) return false
+        layoutBubble(q)
+        return bubble.contains(px, py)
+    }
+
     private fun drawBitmaps(canvas: Canvas, zW: Float, zH: Float, paint: Paint?) {
         val b = bmp
         if (b != null) {
@@ -333,6 +413,7 @@ class PageView(ctx: Context) : View(ctx) {
             }
         }
         for (e in edits) drawEdit(canvas, e, zW, zH)
+        drawQr(canvas, zW, zH)
     }
 
     /** Farbige Markierung (Füllung + Rahmen), nur in der Anzeige, nicht in der gespeicherten PDF. */
@@ -417,6 +498,7 @@ class ZoomRecycler(ctx: Context) : RecyclerView(ctx) {
     var onDragStart: (Float, Float) -> Boolean = { _, _ -> false }
     var onDragMove: (Float, Float) -> Unit = { _, _ -> }
     var onDragEnd: () -> Unit = {}
+    var onLongPressAt: (Float, Float) -> Unit = { _, _ -> }
 
     private var blocked = false
     private var dragCandidate = false
@@ -431,6 +513,9 @@ class ZoomRecycler(ctx: Context) : RecyclerView(ctx) {
     private var lastTapX = 0f
     private var lastTapY = 0f
     private val tapRunnable = Runnable { onTapAt(lastTapX, lastTapY) }
+    private val longRunnable = Runnable {
+        if (!moved && !blocked && !dragging) onLongPressAt(downX, downY)
+    }
 
     private val scaleDetector = ScaleGestureDetector(
         ctx,
@@ -449,6 +534,7 @@ class ZoomRecycler(ctx: Context) : RecyclerView(ctx) {
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         scaleDetector.onTouchEvent(ev)
         val a = ev.actionMasked
+        if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) removeCallbacks(longRunnable)
         if (a == MotionEvent.ACTION_DOWN) {
             blocked = false
             dragging = false
@@ -458,9 +544,12 @@ class ZoomRecycler(ctx: Context) : RecyclerView(ctx) {
             moved = false
             lastX = ev.x
             dragCandidate = onDragStart(ev.x, ev.y)
+            removeCallbacks(longRunnable)
+            if (!dragCandidate) postDelayed(longRunnable, ViewConfiguration.getLongPressTimeout().toLong())
         }
         if (ev.pointerCount > 1 || scaleDetector.isInProgress) {
             moved = true
+            removeCallbacks(longRunnable)
             if (dragging) {
                 dragging = false
                 onDragEnd()
@@ -490,7 +579,10 @@ class ZoomRecycler(ctx: Context) : RecyclerView(ctx) {
             return true
         }
         if (a == MotionEvent.ACTION_MOVE) {
-            if (abs(ev.x - downX) > slop || abs(ev.y - downY) > slop) moved = true
+            if (abs(ev.x - downX) > slop || abs(ev.y - downY) > slop) {
+                moved = true
+                removeCallbacks(longRunnable)
+            }
             if (moved && dragCandidate) {
                 // Eine Bearbeitung (Text/Signatur) wird verschoben: Liste nicht scrollen
                 dragging = true
@@ -891,6 +983,7 @@ class MainActivity : Activity() {
         pages.onDragMove = { x, y -> dragMove(x, y) }
         pages.onDragEnd = { dragEnd() }
         pages.onTapAt = { x, y -> onTapAt(x, y) }
+        pages.onLongPressAt = { x, y -> onLongPress(x, y) }
         pages.onDoubleTapAt = { x, y ->
             val target = if (zoom > 1.5f) 1f else 2.5f
             applyZoom(target / zoom, x, y)
@@ -1015,6 +1108,11 @@ class MainActivity : Activity() {
         menuPanel.addView(menuItem("💾   Bearbeitete PDF speichern") {
             closeMenu()
             saveEditsClicked()
+        })
+        menuPanel.addView(divider())
+        menuPanel.addView(menuItem("📤   Versenden (Mail, WhatsApp …)") {
+            closeMenu()
+            shareCurrent()
         })
         topBox.addView(menuPanel)
 
@@ -1332,6 +1430,7 @@ class MainActivity : Activity() {
         currentMatch = 0
         navBox.visibility = View.GONE
         edits.clear()
+        qrInfo = null
         formFields.clear()
         formPending.clear()
         imgRects.clear()
@@ -1780,6 +1879,7 @@ class MainActivity : Activity() {
         v.editOn = editMode
         v.fields = if (editMode) (formFields[p] ?: emptyList()) else emptyList()
         v.imgRects = if (darkMode) (imgRects[p] ?: emptyList()) else emptyList()
+        v.qr = qrInfo?.takeIf { it.page == p }
         v.sepia = readingMode && !darkMode
         if (p < pageW.size) {
             v.pageWpt = pageW[p]
@@ -1845,6 +1945,17 @@ class MainActivity : Activity() {
     }
 
     private fun onTapAt(x: Float, y: Float) {
+        val q = qrInfo
+        if (q != null) {
+            val v = pages.findChildViewUnder(x, y) as? PageView
+            if (v != null && v.tag == q.page && v.qrHit(x - v.left, y - v.top)) {
+                openQr(q)
+            } else {
+                qrInfo = null
+                refreshVisible()
+            }
+            return
+        }
         if (!editMode) {
             onPageTap()
             return
@@ -3581,6 +3692,251 @@ class MainActivity : Activity() {
         }
     }
 
+    // ------------------------------------------------------------ Versenden
+
+    /** Teilt die geöffnete PDF (mit allen Bearbeitungen, falls vorhanden) über das Android-Teilen-Menü. */
+    private fun shareCurrent() {
+        val src = currentFile
+        if (pageCount == 0 || src == null) {
+            toast("Bitte zuerst eine PDF öffnen.")
+            return
+        }
+        val snap = ArrayList<Edit>(edits)
+        val dw = pageW
+        val dh = pageH
+        val oldStatus = statusText
+        val base = if (currentName.endsWith(".pdf", true)) currentName.dropLast(4) else currentName
+        val safe = base.replace(Regex("[^\\p{L}\\p{N} ._-]"), "_").trim().ifBlank { "Dokument" }
+        val fname = safe + (if (snap.isEmpty()) "" else "_bearbeitet") + ".pdf"
+        setStatus("Bereite Versand vor …")
+        ioExec.execute {
+            try {
+                val dir = File(cacheDir, "share")
+                dir.mkdirs()
+                dir.listFiles()?.forEach { it.delete() }
+                val out = File(dir, fname)
+                if (snap.isEmpty()) {
+                    src.copyTo(out, true)
+                } else {
+                    out.outputStream().use { saveEdited(src, snap, dw, dh, it) }
+                }
+                main.post {
+                    setStatus(oldStatus)
+                    launchShare(out)
+                }
+            } catch (e: Throwable) {
+                main.post {
+                    setStatus(oldStatus)
+                    toast("Versenden nicht möglich: ${errText(e)}")
+                }
+            }
+        }
+    }
+
+    private fun launchShare(f: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", f)
+            val i = Intent(Intent.ACTION_SEND)
+            i.type = "application/pdf"
+            i.putExtra(Intent.EXTRA_STREAM, uri)
+            i.putExtra(Intent.EXTRA_SUBJECT, f.name)
+            i.clipData = ClipData.newRawUri(f.name, uri)
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(Intent.createChooser(i, "PDF senden über"))
+        } catch (e: Throwable) {
+            toast("Versenden nicht möglich: ${errText(e)}")
+        }
+    }
+
+    // ------------------------------------------------------------ QR-Codes (langes Drücken)
+
+    private val qrExec = Executors.newSingleThreadExecutor()
+    private var qrScanner: BarcodeScanner? = null
+    private var qrInfo: QrInfo? = null
+    private var qrBusy = false
+    private val webRe = Regex("^(https?://\\S+|([A-Za-z0-9-]+\\.)+[A-Za-z]{2,}(:\\d+)?(/\\S*)?)$", RegexOption.IGNORE_CASE)
+    private val schemeRe = Regex("^(mailto|tel|sms|smsto|geo):\\S.*$", RegexOption.IGNORE_CASE)
+
+    private fun qrKind(t: String): Int {
+        val s = t.trim()
+        return if (webRe.matches(s)) 0 else if (schemeRe.matches(s)) 1 else 2
+    }
+
+    private fun scanner(): BarcodeScanner {
+        val cur = qrScanner
+        if (cur != null) return cur
+        val c = BarcodeScanning.getClient(
+            BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+        )
+        qrScanner = c
+        return c
+    }
+
+    private fun onLongPress(x: Float, y: Float) {
+        if (editMode || pageCount == 0 || qrBusy) return
+        val v = pages.findChildViewUnder(x, y) as? PageView ?: return
+        val p = v.tag as? Int ?: return
+        if (v.height <= 0 || p >= pageW.size) return
+        val fx = ((x - v.left + panX) / (screenW * zoom)).coerceIn(0f, 1f)
+        val fy = ((y - v.top) / v.height.toFloat()).coerceIn(0f, 1f)
+        pages.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        qrBusy = true
+        toast("Suche QR-Code …", false)
+        val token = loadToken
+        qrExec.execute {
+            var found: QrInfo? = null
+            var failed = false
+            try {
+                found = findQr(p, fx, fy, token)
+            } catch (e: Throwable) {
+                failed = true
+            }
+            val res = found
+            main.post {
+                qrBusy = false
+                if (token == loadToken) {
+                    if (res != null) {
+                        qrInfo = res
+                        refreshVisible()
+                    } else if (failed) {
+                        toast("QR-Code-Erkennung nicht möglich.")
+                    } else {
+                        toast("An dieser Stelle wurde kein QR-Code gefunden.")
+                    }
+                }
+            }
+        }
+    }
+
+    /** Rendert einen Seitenausschnitt (frac = 0..1 der Seite) in der Breite outW. */
+    private fun renderRegion(pos: Int, frac: RectF, outW: Int, token: Int): Bitmap? {
+        val r = renderer ?: return null
+        var res: Bitmap? = null
+        synchronized(lock) {
+            if (token != loadToken || renderer !== r) return null
+            val page = r.openPage(pos)
+            try {
+                val pw = page.width.toFloat()
+                val ph = page.height.toFloat()
+                val sc = outW / (frac.width() * pw)
+                val h = maxOf(1, (frac.height() * ph * sc).toInt())
+                val b = Bitmap.createBitmap(outW, h, Bitmap.Config.ARGB_8888)
+                b.eraseColor(Color.WHITE)
+                val mx = Matrix()
+                mx.postScale(sc, sc)
+                mx.postTranslate(-frac.left * pw * sc, -frac.top * ph * sc)
+                page.render(b, null, mx, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                res = b
+            } finally {
+                page.close()
+            }
+        }
+        return res
+    }
+
+    private fun pickQr(list: List<Barcode>, bw: Int, bh: Int, frac: RectF, fx: Float, fy: Float, margin: Float, p: Int): QrInfo? {
+        var best: QrInfo? = null
+        var bd = Float.MAX_VALUE
+        for (b in list) {
+            val box = b.boundingBox ?: continue
+            val text = (b.url?.url ?: b.rawValue) ?: continue
+            if (text.isBlank()) continue
+            val r = RectF(
+                frac.left + box.left.toFloat() / bw * frac.width(),
+                frac.top + box.top.toFloat() / bh * frac.height(),
+                frac.left + box.right.toFloat() / bw * frac.width(),
+                frac.top + box.bottom.toFloat() / bh * frac.height()
+            )
+            val big = RectF(r.left - margin, r.top - margin, r.right + margin, r.bottom + margin)
+            if (!big.contains(fx, fy)) continue
+            val d = abs(r.centerX() - fx) + abs(r.centerY() - fy)
+            if (d < bd) {
+                bd = d
+                best = QrInfo(p, r, text.trim(), qrKind(text))
+            }
+        }
+        return best
+    }
+
+    /** Sucht an der gedrückten Stelle einen QR-Code: erst im Ausschnitt um den Finger (scharf), dann auf der ganzen Seite. */
+    private fun findQr(p: Int, fx: Float, fy: Float, token: Int): QrInfo? {
+        val wf = 0.4f
+        val hf = (wf * pageW[p] / pageH[p]).coerceIn(0.05f, 1f)
+        val l = (fx - wf / 2f).coerceIn(0f, 1f - wf)
+        val t = (fy - hf / 2f).coerceIn(0f, maxOf(0f, 1f - hf))
+        val part = RectF(l, t, l + wf, t + hf)
+        val b1 = renderRegion(p, part, 1200, token)
+        if (b1 != null) {
+            try {
+                val list: List<Barcode> = Tasks.await(scanner().process(InputImage.fromBitmap(b1, 0)))
+                val q = pickQr(list, b1.width, b1.height, part, fx, fy, 0.15f * wf, p)
+                if (q != null) return q
+            } finally {
+                b1.recycle()
+            }
+        }
+        if (token != loadToken) return null
+        val outW = minOf(2600f, 3800f * pageW[p] / pageH[p]).toInt().coerceAtLeast(600)
+        val full = RectF(0f, 0f, 1f, 1f)
+        val b2 = renderRegion(p, full, outW, token) ?: return null
+        try {
+            val list: List<Barcode> = Tasks.await(scanner().process(InputImage.fromBitmap(b2, 0)))
+            return pickQr(list, b2.width, b2.height, full, fx, fy, 0.02f, p)
+        } finally {
+            b2.recycle()
+        }
+    }
+
+    private fun openQr(q: QrInfo) {
+        when (q.kind) {
+            0 -> {
+                var u = q.text.trim()
+                if (!u.contains("://")) u = "https://$u"
+                openInFirefox(u)
+            }
+            1 -> {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(q.text.trim())))
+                } catch (e: Throwable) {
+                    toast("Keine App zum Öffnen gefunden.")
+                }
+            }
+            else -> {
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("QR-Code", q.text))
+                    toast("Kein Link – Text wurde kopiert.", false)
+                } catch (e: Throwable) {
+                    toast("Text konnte nicht kopiert werden.")
+                }
+            }
+        }
+        qrInfo = null
+        refreshVisible()
+    }
+
+    /** Öffnet den Link in Firefox; ist Firefox nicht installiert, im Standardbrowser. */
+    private fun openInFirefox(url: String) {
+        val uri = Uri.parse(url)
+        val pkgs = arrayOf("org.mozilla.firefox", "org.mozilla.firefox_beta", "org.mozilla.fenix")
+        for (pk in pkgs) {
+            try {
+                val i = Intent(Intent.ACTION_VIEW, uri)
+                i.setPackage(pk)
+                startActivity(i)
+                return
+            } catch (e: ActivityNotFoundException) {
+            } catch (e: Throwable) {
+            }
+        }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, uri))
+            toast("Firefox ist nicht installiert – Link im Standardbrowser geöffnet.")
+        } catch (e: Throwable) {
+            toast("Kein Browser gefunden.")
+        }
+    }
+
     // ------------------------------------------------------------ Auswahl & Speichern
 
     private fun pick(mime: String, req: Int) {
@@ -4012,56 +4368,6 @@ class MainActivity : Activity() {
                     cs.endText()
                 }
             }
-        }
-    }
-
-    private fun loadBitmap(u: Uri): Bitmap? {
-        val bounds = BitmapFactory.Options()
-        bounds.inJustDecodeBounds = true
-        contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        var s = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / s > 2400) s *= 2
-        val o = BitmapFactory.Options()
-        o.inSampleSize = s
-        val bmp = contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, o) }
-            ?: return null
-        var rot = 0f
-        try {
-            contentResolver.openInputStream(u)?.use {
-                val ori = ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1)
-                rot = when (ori) {
-                    6 -> 90f
-                    3 -> 180f
-                    8 -> 270f
-                    else -> 0f
-                }
-            }
-        } catch (e: Exception) {
-        }
-        if (rot == 0f) return bmp
-        val mx = Matrix()
-        mx.postRotate(rot)
-        return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, mx, true)
-    }
-
-    private fun imagesTo(uris: List<Uri>, out: OutputStream) {
-        val doc = PdfDocument()
-        try {
-            var pageNo = 0
-            for (u in uris) {
-                val bmp = loadBitmap(u) ?: continue
-                pageNo++
-                val pw = 595
-                val ph = maxOf(1, (595f * bmp.height / bmp.width).toInt())
-                val page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, pageNo).create())
-                page.canvas.drawBitmap(bmp, null, Rect(0, 0, pw, ph), null)
-                doc.finishPage(page)
-                bmp.recycle()
-            }
-            if (pageNo == 0) throw IllegalStateException("Keine Bilder lesbar")
-            doc.writeTo(out)
-        } finally {
-            doc.close()
         }
     }
 }
